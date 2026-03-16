@@ -264,6 +264,15 @@ defmodule Anubis.Server.Base do
     handle_sampling_timeout(request_id, state)
   end
 
+  def handle_info({:send_elicitation_request, params, timeout}, state) do
+    request_id = ID.generate_request_id()
+    handle_elicitation_request_send(request_id, params, timeout, state)
+  end
+
+  def handle_info({:elicitation_request_timeout, request_id}, state) do
+    handle_elicitation_timeout(request_id, state)
+  end
+
   def handle_info({:send_roots_request, timeout}, state) do
     request_id = ID.generate_request_id()
     handle_roots_request_send(request_id, timeout, state)
@@ -802,6 +811,9 @@ defmodule Anubis.Server.Base do
       "sampling/createMessage" ->
         handle_sampling(result, request_id, state)
 
+      "elicitation/create" ->
+        handle_elicitation(result, request_id, state)
+
       "roots/list" ->
         handle_roots(result["roots"] || [], request_id, state)
 
@@ -911,6 +923,72 @@ defmodule Anubis.Server.Base do
 
       {:stop, reason, new_frame} ->
         {:stop, reason, %{state | frame: new_frame}}
+    end
+  end
+
+  # Elicitation request helpers
+
+  defp handle_elicitation_request_send(request_id, params, timeout, state) do
+    timer_ref =
+      Process.send_after(self(), {:elicitation_request_timeout, request_id}, timeout)
+
+    request_info = %{
+      method: "elicitation/create",
+      session_id: state.frame.private.session_id,
+      timer_ref: timer_ref
+    }
+
+    state = put_in(state.server_requests[request_id], request_info)
+
+    with :ok <- validate_client_capability(state, "elicitation"),
+         {:ok, request_data} <-
+           encode_request("elicitation/create", params, request_id),
+         :ok <- send_to_transport(state.transport, request_data, timeout: state.timeout) do
+      Logging.server_event("sent_elicitation_request", %{request_id: request_id})
+      {:noreply, state}
+    else
+      {:error, error} ->
+        Process.cancel_timer(timer_ref)
+
+        state = %{
+          state
+          | server_requests: Map.delete(state.server_requests, request_id)
+        }
+
+        Logging.server_event(
+          "failed_send_elicitation_request",
+          %{request_id: request_id, error: error},
+          level: :error
+        )
+
+        {:noreply, state}
+    end
+  end
+
+  defp handle_elicitation_timeout(request_id, state) do
+    case Map.pop(state.server_requests, request_id) do
+      {nil, _} ->
+        {:noreply, state}
+
+      {_request_info, updated_requests} ->
+        Logging.server_event("elicitation_request_timeout", %{request_id: request_id}, level: :warning)
+
+        {:noreply, %{state | server_requests: updated_requests}}
+    end
+  end
+
+  defp handle_elicitation(result, request_id, %{module: module} = state) do
+    if Anubis.exported?(module, :handle_elicitation, 3) do
+      case module.handle_elicitation(result, request_id, state.frame) do
+        {:noreply, new_frame} ->
+          {:noreply, %{state | frame: new_frame}}
+
+        {:stop, reason, new_frame} ->
+          {:stop, reason, %{state | frame: new_frame}}
+      end
+    else
+      Logging.server_event("unhandled_elicitation_response", %{request_id: request_id}, level: :warning)
+      {:noreply, state}
     end
   end
 end

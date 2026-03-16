@@ -386,6 +386,34 @@ defmodule Anubis.Server do
               {:noreply, Frame.t()}
               | {:stop, reason :: term(), Frame.t()}
 
+  @doc """
+  Handles the response from an elicitation/create request sent to the client.
+
+  This callback is invoked when the client responds to an elicitation request
+  initiated by the server. The response contains the user's answer to the
+  structured question.
+
+  ## Parameters
+
+    * `response` - The response from the client containing:
+      * `"action"` - "accept" or "decline"
+      * `"content"` - Map of field values when accepted
+    * `request_id` - The ID of the original request for correlation
+    * `frame` - The current server frame
+
+  ## Returns
+
+    * `{:noreply, frame}` - Continue processing
+    * `{:stop, reason, frame}` - Stop the server
+  """
+  @callback handle_elicitation(
+              response :: map(),
+              request_id :: String.t(),
+              Frame.t()
+            ) ::
+              {:noreply, Frame.t()}
+              | {:stop, reason :: term(), Frame.t()}
+
   @optional_callbacks handle_notification: 2,
                       handle_info: 2,
                       handle_call: 3,
@@ -398,7 +426,8 @@ defmodule Anubis.Server do
                       init: 2,
                       handle_sampling: 3,
                       handle_completion: 3,
-                      handle_roots: 3
+                      handle_roots: 3,
+                      handle_elicitation: 3
 
   @doc """
   Checks if the MCP session has been initialized.
@@ -887,6 +916,48 @@ defmodule Anubis.Server do
     server = frame.private.server_module
     pid = registry.whereis_server(server)
     send(pid, {:send_sampling_request, params, timeout})
+    :ok
+  end
+
+  @doc """
+  Sends an elicitation/create request to the client.
+
+  This function is used when the server needs to ask the user a structured question.
+  The client must have declared the elicitation capability during initialization.
+
+  Note: This is an asynchronous operation. The response will be delivered to your
+  `handle_elicitation/3` callback.
+
+  ## Options
+
+    * `:requested_schema` — JSON Schema map for the expected answer fields (default: `%{}`)
+    * `:timeout` — response timeout in ms (default: 120_000 — 2 minutes for human response)
+
+  ## Examples
+
+      :ok = Anubis.Server.send_elicitation_request(frame, "What environment?",
+        requested_schema: %{
+          "type" => "object",
+          "properties" => %{
+            "env" => %{"type" => "string", "enum" => ["staging", "production"]}
+          }
+        }
+      )
+  """
+  @spec send_elicitation_request(Frame.t(), String.t(), keyword()) :: :ok
+  def send_elicitation_request(%Frame{} = frame, message, opts \\ []) do
+    requested_schema = Keyword.get(opts, :requested_schema, %{})
+    timeout = Keyword.get(opts, :timeout, 120_000)
+
+    params = %{
+      "message" => message,
+      "requestedSchema" => requested_schema
+    }
+
+    registry = frame.private.server_registry
+    server = frame.private.server_module
+    pid = registry.whereis_server(server)
+    send(pid, {:send_elicitation_request, params, timeout})
     :ok
   end
 

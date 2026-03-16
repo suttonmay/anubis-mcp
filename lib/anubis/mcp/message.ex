@@ -9,7 +9,7 @@ defmodule Anubis.MCP.Message do
 
   # MCP message schemas
 
-  @request_methods ~w(initialize ping resources/list resources/templates/list resources/read prompts/get prompts/list tools/call tools/list logging/setLevel completion/complete roots/list sampling/createMessage)
+  @request_methods ~w(initialize ping resources/list resources/templates/list resources/read prompts/get prompts/list tools/call tools/list logging/setLevel completion/complete roots/list sampling/createMessage elicitation/create)
 
   @init_params_schema %{
     "protocolVersion" => {:required, :string},
@@ -116,6 +116,11 @@ defmodule Anubis.MCP.Message do
     "maxTokens" => :integer
   }
 
+  @elicitation_create_params %{
+    "message" => {:required, :string},
+    "requestedSchema" => {:required, :map}
+  }
+
   defschema(
     :request_schema,
     %{
@@ -149,6 +154,7 @@ defmodule Anubis.MCP.Message do
   defp parse_request_params_by_method(%{"method" => "logging/setLevel"}), do: {:ok, @set_log_level_params_schema}
   defp parse_request_params_by_method(%{"method" => "completion/complete"}), do: {:ok, @completion_complete_params_schema}
   defp parse_request_params_by_method(%{"method" => "sampling/createMessage"}), do: {:ok, @sampling_create_params}
+  defp parse_request_params_by_method(%{"method" => "elicitation/create"}), do: {:ok, @elicitation_create_params}
   defp parse_request_params_by_method(%{"method" => "roots/list"}), do: {:ok, :map}
   defp parse_request_params_by_method(_), do: {:ok, :map}
 

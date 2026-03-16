@@ -247,6 +247,7 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
   @impl GenServer
   def handle_call({:register_sse_handler, session_id, pid}, _from, state) do
     ref = Process.monitor(pid)
+    was_empty = Enum.empty?(state.sse_handlers)
 
     sse_handlers = Map.put(state.sse_handlers, session_id, {pid, ref})
 
@@ -255,7 +256,13 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
       handler_pid: inspect(pid)
     })
 
-    {:reply, :ok, %{state | sse_handlers: sse_handlers}}
+    new_state = %{state | sse_handlers: sse_handlers}
+
+    if was_empty and new_state.keepalive_enabled do
+      schedule_keepalive(new_state.keepalive_interval)
+    end
+
+    {:reply, :ok, new_state}
   end
 
   @impl GenServer
