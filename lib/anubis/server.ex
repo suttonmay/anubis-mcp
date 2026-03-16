@@ -977,4 +977,35 @@ defmodule Anubis.Server do
     send(pid, {:send_roots_request, timeout})
     :ok
   end
+
+  @doc """
+  Completes a previously deferred tool response.
+
+  When a tool handler returns `{:defer, frame}`, the server holds the client's
+  request open without blocking the server process. Call this function when
+  the deferred result is available (e.g., after user input or async processing)
+  to deliver the tool response to the waiting client.
+
+  The `request_id` must match the `frame.request.id` from the original tool call.
+
+  ## Examples
+
+      # In a tool's execute/2 — defer the response
+      def execute(_params, frame) do
+        request_id = frame.request.id
+        schedule_async_work(request_id)
+        {:defer, frame}
+      end
+
+      # Later, when the result is ready
+      Anubis.Server.complete_deferred(frame, request_id, %{"answer" => "42"})
+  """
+  @spec complete_deferred(Frame.t(), String.t(), map()) :: :ok
+  def complete_deferred(%Frame{} = frame, request_id, response) when is_binary(request_id) do
+    registry = frame.private.server_registry
+    server = frame.private.server_module
+    pid = registry.whereis_server(server)
+    send(pid, {:complete_deferred, request_id, response})
+    :ok
+  end
 end

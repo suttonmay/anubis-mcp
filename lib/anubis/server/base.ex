@@ -39,6 +39,14 @@ defmodule Anubis.Server.Base do
               metadata: map(),
               timer_ref: reference()
             }
+          },
+          deferred_requests: %{
+            required(String.t()) => %{
+              from: GenServer.from(),
+              request_id: String.t(),
+              method: String.t(),
+              session_id: String.t()
+            }
           }
         }
 
@@ -92,6 +100,7 @@ defmodule Anubis.Server.Base do
       expiry_timers: %{},
       frame: Frame.new(),
       server_requests: %{},
+      deferred_requests: %{},
       timeout: opts.timeout
     }
 
@@ -111,10 +120,10 @@ defmodule Anubis.Server.Base do
   end
 
   @impl GenServer
-  def handle_call({:request, decoded, session_id, context}, _from, state) when is_map(decoded) do
+  def handle_call({:request, decoded, session_id, context}, from, state) when is_map(decoded) do
     with {:ok, {%Session{} = session, state}} <-
            maybe_attach_session(session_id, context, state) do
-      case handle_single_request(decoded, session, state) do
+      case handle_single_request(decoded, session, state, from) do
         {:reply, {:ok, %{"result" => result} = response}, new_state} ->
           request_id = response["id"]
           if request_id, do: Session.complete_request(session.name, request_id)
@@ -131,6 +140,9 @@ defmodule Anubis.Server.Base do
           request_id = decoded["id"]
           if request_id, do: Session.complete_request(session.name, request_id)
           {:reply, {:error, error}, new_state}
+
+        {:noreply, new_state} ->
+          {:noreply, new_state}
       end
     end
   end
@@ -282,6 +294,10 @@ defmodule Anubis.Server.Base do
     handle_roots_timeout(request_id, state)
   end
 
+  def handle_info({:complete_deferred, request_id, response}, state) do
+    handle_complete_deferred(request_id, response, state)
+  end
+
   def handle_info(event, %{module: module} = state) do
     if Anubis.exported?(module, :handle_info, 2) do
       case module.handle_info(event, state.frame) do
@@ -331,7 +347,7 @@ defmodule Anubis.Server.Base do
     end)
   end
 
-  @non_printable_keys ~w(transport sessions expiry_timers server_requests)a
+  @non_printable_keys ~w(transport sessions expiry_timers server_requests deferred_requests)a
 
   defp format_state(state) do
     pending_requests = format_pending_requests(state.server_requests)
@@ -362,7 +378,7 @@ defmodule Anubis.Server.Base do
             when Message.is_initialize_lifecycle(decoded) or
                    Session.is_initialized(session)
 
-  defp handle_single_request(decoded, session, state) do
+  defp handle_single_request(decoded, session, state, from) do
     cond do
       Message.is_response(decoded) and server_request?(decoded["id"], state) ->
         handle_server_request_response(decoded, state)
@@ -377,7 +393,7 @@ defmodule Anubis.Server.Base do
         handle_server_not_initialized(state)
 
       Message.is_request(decoded) ->
-        handle_request(decoded, session, state)
+        handle_request(decoded, session, state, from)
 
       true ->
         handle_invalid_request(state)
@@ -411,7 +427,7 @@ defmodule Anubis.Server.Base do
 
   # Request handling
 
-  defp handle_request(%{"params" => params} = request, session, state) when Message.is_initialize(request) do
+  defp handle_request(%{"params" => params} = request, session, state, _from) when Message.is_initialize(request) do
     %{
       "clientInfo" => client_info,
       "capabilities" => client_capabilities,
@@ -450,14 +466,14 @@ defmodule Anubis.Server.Base do
     {:reply, {:ok, Message.build_response(result, request["id"])}, state}
   end
 
-  defp handle_request(%{"id" => request_id, "method" => "logging/setLevel"} = request, session, state)
+  defp handle_request(%{"id" => request_id, "method" => "logging/setLevel"} = request, session, state, _from)
        when Server.is_supported_capability(state.capabilities, "logging") do
     level = request["params"]["level"]
     :ok = Session.set_log_level(session.name, level)
     {:reply, {:ok, Message.build_response(%{}, request_id)}, state}
   end
 
-  defp handle_request(%{"id" => request_id, "method" => method} = request, session, state) do
+  defp handle_request(%{"id" => request_id, "method" => method} = request, session, state, from) do
     Logging.server_event("handling_request", %{id: request_id, method: method})
 
     :ok = Session.track_request(session.name, request_id, method)
@@ -475,7 +491,7 @@ defmodule Anubis.Server.Base do
         params: request["params"] || %{}
       })
 
-    server_request(request, %{state | frame: frame})
+    server_request(request, %{state | frame: frame}, from)
   end
 
   # Notification handling
@@ -549,7 +565,7 @@ defmodule Anubis.Server.Base do
 
   # Helper functions
 
-  defp server_request(%{"id" => request_id, "method" => method} = request, %{module: module} = state) do
+  defp server_request(%{"id" => request_id, "method" => method} = request, %{module: module} = state, from) do
     case module.handle_request(request, state.frame) do
       {:reply, response, %Frame{} = frame} ->
         Telemetry.execute(
@@ -571,6 +587,31 @@ defmodule Anubis.Server.Base do
 
         frame = Frame.clear_request(frame)
         {:reply, {:ok, nil}, %{state | frame: frame}}
+
+      {:defer, %Frame{} = frame} ->
+        Logging.server_event("request_deferred", %{
+          id: request_id,
+          method: method,
+          session_id: frame.private[:session_id]
+        })
+
+        Telemetry.execute(
+          Telemetry.event_server_response(),
+          %{system_time: System.system_time()},
+          %{id: request_id, method: method, status: :deferred}
+        )
+
+        deferred = %{
+          from: from,
+          request_id: request_id,
+          method: method,
+          session_id: frame.private[:session_id]
+        }
+
+        frame = Frame.clear_request(frame)
+
+        {:noreply,
+         %{state | frame: frame, deferred_requests: Map.put(state.deferred_requests, request_id, deferred)}}
 
       {:error, %Error{} = error, %Frame{} = frame} ->
         Logging.server_event(
@@ -989,6 +1030,33 @@ defmodule Anubis.Server.Base do
     else
       Logging.server_event("unhandled_elicitation_response", %{request_id: request_id}, level: :warning)
       {:noreply, state}
+    end
+  end
+
+  # Deferred request completion
+
+  defp handle_complete_deferred(request_id, response, state) do
+    case Map.pop(state.deferred_requests, request_id) do
+      {nil, _} ->
+        Logging.server_event(
+          "complete_deferred_not_found",
+          %{request_id: request_id},
+          level: :warning
+        )
+
+        {:noreply, state}
+
+      {deferred, remaining} ->
+        encoded = Message.encode_response(%{"result" => response}, request_id)
+        GenServer.reply(deferred.from, encoded)
+
+        Logging.server_event("deferred_request_completed", %{
+          request_id: request_id,
+          method: deferred.method,
+          session_id: deferred.session_id
+        })
+
+        {:noreply, %{state | deferred_requests: remaining}}
     end
   end
 end
