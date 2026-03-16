@@ -165,10 +165,22 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
 
   Called by the Plug when a message is received via HTTP POST.
   """
-  @spec handle_message(request_t) :: {:ok, binary() | nil} | {:error, term()}
+  @spec handle_message(request_t) :: {:ok, binary() | nil} | {:deferred, term()} | {:error, term()}
   def handle_message(%RequestParams{transport: transport} = params) do
     timeout = params.timeout + 1_000
     GenServer.call(transport, {:handle_message, params}, timeout)
+  end
+
+  @doc """
+  Waits for a deferred request to complete.
+
+  Called by the Plug after `handle_message/1` returns `{:deferred, request_id}`.
+  Blocks until the server delivers the deferred response via `complete_deferred`.
+  """
+  @spec await_deferred(GenServer.server(), term(), timeout()) ::
+          {:ok, binary()} | {:error, term()}
+  def await_deferred(transport, request_id, timeout \\ :timer.hours(1)) do
+    GenServer.call(transport, {:await_deferred, request_id}, timeout)
   end
 
   @doc """
@@ -178,7 +190,7 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
   or return it as a regular HTTP response.
   """
   @spec handle_message_for_sse(request_t) ::
-          {:ok, binary()} | {:sse, binary()} | {:error, term()}
+          {:ok, binary()} | {:sse, binary()} | {:deferred, term()} | {:error, term()}
   def handle_message_for_sse(%RequestParams{transport: transport} = params) do
     timeout = params.timeout + 1_000
     GenServer.call(transport, {:handle_message_for_sse, params}, timeout)
@@ -219,6 +231,8 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
       # Map of session_id => {pid, monitor_ref}
       sse_handlers: %{},
       active_tasks: %{},
+      # Map of request_id => %{from: from} | %{response: encoded}
+      deferred_requests: %{},
       # keepalive
       keepalive_interval: opts.keepalive_interval,
       keepalive_enabled: opts.keepalive
@@ -364,6 +378,19 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
     {:reply, :ok, state}
   end
 
+  @impl GenServer
+  def handle_call({:await_deferred, request_id}, from, state) do
+    case Map.pop(state.deferred_requests, request_id) do
+      # Response already arrived before await — reply immediately
+      {%{response: response}, remaining} ->
+        {:reply, {:ok, response}, %{state | deferred_requests: remaining}}
+
+      # No response yet — park the caller until deferred_response arrives
+      _ ->
+        {:noreply, put_in(state.deferred_requests[request_id], %{from: from})}
+    end
+  end
+
   defp forward_request_to_server(server, params, has_sse_handler \\ false) do
     msg = {:request, params.message, params.session_id, params.context}
 
@@ -373,6 +400,9 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
 
       {:ok, response} ->
         {:ok, response}
+
+      {:deferred, request_id} ->
+        {:deferred, request_id}
 
       {:error, reason} ->
         Logging.transport_event(
@@ -387,6 +417,20 @@ defmodule Anubis.Server.Transport.StreamableHTTP do
     :exit, reason ->
       Logging.transport_event("server_call_failed", %{reason: reason}, level: :error)
       {:error, :server_unavailable}
+  end
+
+  @impl GenServer
+  def handle_cast({:deferred_response, request_id, response}, state) do
+    case Map.pop(state.deferred_requests, request_id) do
+      # Caller is already waiting — reply immediately
+      {%{from: from}, remaining} ->
+        GenServer.reply(from, {:ok, response})
+        {:noreply, %{state | deferred_requests: remaining}}
+
+      # Caller hasn't called await_deferred yet — buffer the response
+      {nil, _} ->
+        {:noreply, put_in(state.deferred_requests[request_id], %{response: response})}
+    end
   end
 
   @impl GenServer

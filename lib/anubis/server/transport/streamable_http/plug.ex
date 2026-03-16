@@ -241,6 +241,9 @@ if Code.ensure_loaded?(Plug) do
           |> maybe_add_session_header(params.session_header, params.session_id)
           |> send_resp(200, response)
 
+        {:deferred, request_id} ->
+          await_deferred_response(conn, params, request_id)
+
         {:error, error} ->
           handle_request_error(conn, error, params.message)
       end
@@ -248,6 +251,22 @@ if Code.ensure_loaded?(Plug) do
 
     defp handle_json_request(conn, params) do
       case StreamableHTTP.handle_message(params) do
+        {:ok, response} ->
+          conn
+          |> put_resp_content_type("application/json")
+          |> maybe_add_session_header(params.session_header, params.session_id)
+          |> send_resp(200, response)
+
+        {:deferred, request_id} ->
+          await_deferred_response(conn, params, request_id)
+
+        {:error, error} ->
+          handle_request_error(conn, error, params.message)
+      end
+    end
+
+    defp await_deferred_response(conn, params, request_id) do
+      case StreamableHTTP.await_deferred(params.transport, request_id) do
         {:ok, response} ->
           conn
           |> put_resp_content_type("application/json")

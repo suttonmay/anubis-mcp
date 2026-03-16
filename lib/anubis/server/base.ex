@@ -136,6 +136,9 @@ defmodule Anubis.Server.Base do
 
           {:reply, Message.encode_error(%{"error" => error}, response["id"]), new_state}
 
+        {:reply, {:deferred, request_id}, new_state} ->
+          {:reply, {:deferred, request_id}, new_state}
+
         {:reply, {:error, error}, new_state} ->
           request_id = decoded["id"]
           if request_id, do: Session.complete_request(session.name, request_id)
@@ -565,7 +568,7 @@ defmodule Anubis.Server.Base do
 
   # Helper functions
 
-  defp server_request(%{"id" => request_id, "method" => method} = request, %{module: module} = state, from) do
+  defp server_request(%{"id" => request_id, "method" => method} = request, %{module: module} = state, _from) do
     case module.handle_request(request, state.frame) do
       {:reply, response, %Frame{} = frame} ->
         Telemetry.execute(
@@ -602,7 +605,6 @@ defmodule Anubis.Server.Base do
         )
 
         deferred = %{
-          from: from,
           request_id: request_id,
           method: method,
           session_id: frame.private[:session_id]
@@ -610,7 +612,7 @@ defmodule Anubis.Server.Base do
 
         frame = Frame.clear_request(frame)
 
-        {:noreply,
+        {:reply, {:deferred, request_id},
          %{state | frame: frame, deferred_requests: Map.put(state.deferred_requests, request_id, deferred)}}
 
       {:error, %Error{} = error, %Frame{} = frame} ->
@@ -736,6 +738,27 @@ defmodule Anubis.Server.Base do
     end
   end
 
+  # Session-targeted transport send (for elicitation/sampling — must not broadcast)
+
+  defp send_to_session(nil, _session_id, _data, _opts) do
+    {:error, Error.transport(:no_transport, %{message: "No transport configured"})}
+  end
+
+  defp send_to_session(%{layer: layer, name: name}, session_id, data, _opts) do
+    if function_exported?(layer, :route_to_session, 3) do
+      case layer.route_to_session(name, session_id, data) do
+        :ok -> :ok
+        {:error, :no_sse_handler} -> {:error, "No active connection for session #{session_id}"}
+        {:error, reason} -> {:error, Error.transport(:send_failure, %{original_reason: reason})}
+      end
+    else
+      # Fallback for transports without session routing (e.g. STDIO)
+      with {:error, reason} <- layer.send_message(name, data, []) do
+        {:error, Error.transport(:send_failure, %{original_reason: reason})}
+      end
+    end
+  end
+
   # Session expiry timer management
 
   defp schedule_session_expiry(session_id, timeout) do
@@ -772,11 +795,13 @@ defmodule Anubis.Server.Base do
 
     state = put_in(state.server_requests[request_id], request_info)
 
+    session_id = request_info.session_id
+
     with :ok <- validate_client_capability(state, "sampling"),
          {:ok, request_data} <-
            encode_request("sampling/createMessage", params, request_id),
-         :ok <- send_to_transport(state.transport, request_data, timeout: state.timeout) do
-      Logging.server_event("sent_sampling_request", %{request_id: request_id})
+         :ok <- send_to_session(state.transport, session_id, request_data, timeout: state.timeout) do
+      Logging.server_event("sent_sampling_request", %{request_id: request_id, session_id: session_id})
       {:noreply, state}
     else
       {:error, error} ->
@@ -981,11 +1006,13 @@ defmodule Anubis.Server.Base do
 
     state = put_in(state.server_requests[request_id], request_info)
 
+    session_id = request_info.session_id
+
     with :ok <- validate_client_capability(state, "elicitation"),
          {:ok, request_data} <-
            encode_request("elicitation/create", params, request_id),
-         :ok <- send_to_transport(state.transport, request_data, timeout: state.timeout) do
-      Logging.server_event("sent_elicitation_request", %{request_id: request_id})
+         :ok <- send_to_session(state.transport, session_id, request_data, timeout: state.timeout) do
+      Logging.server_event("sent_elicitation_request", %{request_id: request_id, session_id: session_id})
       {:noreply, state}
     else
       {:error, error} ->
@@ -1047,8 +1074,11 @@ defmodule Anubis.Server.Base do
         {:noreply, state}
 
       {deferred, remaining} ->
-        encoded = Message.encode_response(%{"result" => response}, request_id)
-        GenServer.reply(deferred.from, encoded)
+        {:ok, encoded} = Message.encode_response(%{"result" => response}, request_id)
+
+        if state.transport do
+          GenServer.cast(state.transport.name, {:deferred_response, request_id, encoded})
+        end
 
         Logging.server_event("deferred_request_completed", %{
           request_id: request_id,

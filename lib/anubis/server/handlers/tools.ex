@@ -69,6 +69,9 @@ defmodule Anubis.Server.Handlers.Tools do
       {:noreply, frame} ->
         {:reply, %{"content" => [], "isError" => false}, frame}
 
+      {:defer, frame} ->
+        {:defer, frame}
+
       {:error, %Error{} = error, frame} ->
         {:error, error, frame}
     end
@@ -81,6 +84,9 @@ defmodule Anubis.Server.Handlers.Tools do
 
       {:noreply, frame} ->
         {:reply, %{"content" => [], "isError" => false}, frame}
+
+      {:defer, frame} ->
+        {:defer, frame}
 
       {:error, %Error{} = error, frame} ->
         {:error, error, frame}
